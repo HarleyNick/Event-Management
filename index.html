@@ -75,6 +75,8 @@
 
         <!-- Form-level error (e.g. "Email or password is incorrect") -->
         <div class="form-err" id="form-err" role="alert"></div>
+        <!-- Success note (e.g. "check your email to verify") -->
+        <div class="hint" id="form-ok" role="status"></div>
 
         <!-- ROLE PICKER (shown for both sign in and register) -->
         <fieldset data-step="1">
@@ -292,6 +294,9 @@
 
 <!-- JavaScript: all the page logic lives in js/login.js.
      It is loaded at the end of the body so the HTML above exists first. -->
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="js/supabase-config.js"></script>
+<script src="js/auth-client.js"></script>
 <script src="js/login.js"></script>
 </body>
 </html>

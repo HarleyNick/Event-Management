@@ -4,7 +4,7 @@
 
    Contents
    1. Helpers
-   2. Local account storage
+   2. Server authentication (Supabase)
    3. State
    4. Validation rules
    5. Validation functions
@@ -35,41 +35,150 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
 
 
 /* ==========================================================================
-   2. LOCAL ACCOUNT STORAGE
-   Accounts are stored in this browser until a backend is connected.
+   2. SERVER AUTHENTICATION (Supabase Auth)
+   Passwords are hashed (bcrypt, per-user salt) and checked ON THE SERVER. The server
+   issues an expiring session token that can be revoked. Roles live in the database
+   (public.profiles) and can only be changed by a super admin, never by this page.
    ========================================================================== */
+const sb = window.portalAuth;                  // created in js/auth-client.js
+const roleKey = r => r.toLowerCase().replace(/\s+/g, '');
+const MFA_ROLES = ['superadmin'];              // roles that MUST use an authenticator app
 
-// Create a new account. Should return { ok: true } on success.
-// NOTE: data.photo is a File. To send it to a real server use FormData
-// (formData.append('photo', data.photo)); JSON cannot carry a file.
+// --- Courtesy brute-force delay (the REAL lockout is on the server, see the SQL hook) ---
+const THROTTLE_KEY = 'portal-login-throttle';
+function readThrottle(){
+  try { return JSON.parse(localStorage.getItem(THROTTLE_KEY)) || {}; } catch { return {}; }
+}
+function throttleSecondsLeft(){
+  return Math.max(0, Math.ceil(((readThrottle().until || 0) - Date.now()) / 1000));
+}
+function recordFailure(){
+  const n = (readThrottle().n || 0) + 1;
+  const until = n >= 5 ? Date.now() + Math.min(30 * 2 ** (n - 5), 900) * 1000 : 0;
+  try { localStorage.setItem(THROTTLE_KEY, JSON.stringify({ n, until })); } catch {}
+}
+function clearFailures(){
+  try { localStorage.removeItem(THROTTLE_KEY); } catch {}
+}
+
+// Create a new account. The server sends a verification email; there is NO session yet.
+// The role sent here is only a REQUEST: the database trigger decides what is granted.
 async function apiRegister(data){
-  await wait(700);
-  const accountsKey = 'portal-accounts-v1';
-  let accounts = [];
-  try { accounts = JSON.parse(localStorage.getItem(accountsKey) || '[]'); } catch { accounts = []; }
-  if (!Array.isArray(accounts)) accounts = [];
-  const email = data.email.trim().toLowerCase();
-  const duplicate = accounts.some(account => account.email && account.email.toLowerCase() === email);
-  if (duplicate) throw new Error('An account already exists for that email.');
+  if (!sb) throw new Error('Auth is not configured');
+  const { error } = await sb.auth.signUp({
+    email: data.email.trim().toLowerCase(),
+    password: data.password,
+    options: {
+      emailRedirectTo: new URL('index.html', window.location.href).href,
+      data: {
+        name: data.name, team: data.team, job: data.job, org: data.org, about: data.about,
+        skills: data.skills, links: data.links, requested_role: roleKey(data.role)
+      }
+    }
+  });
+  if (error) throw error;
   return { ok: true };
 }
 
-// Sign in. Should return { ok: true } if email and password are correct.
-async function apiLogin(data){
-  await wait(700);
-  const email = data.email.trim().toLowerCase();
-  const role = data.role.toLowerCase().replace(/\s+/g, '');
+// Reads the signed-in person's own profile (role comes from the database).
+async function fetchOwnProfile(){
+  const { data: { user: authUser } } = await sb.auth.getUser();
+  if (!authUser) return null;
+  const { data, error } = await sb.from('profiles').select('*').eq('id', authUser.id).single();
+  return error ? null : data;
+}
 
-  let accounts = [];
-  try { accounts = JSON.parse(localStorage.getItem('portal-accounts-v1') || '[]'); } catch { accounts = []; }
-  if (!Array.isArray(accounts)) return { ok: false };
-  const account = accounts.find(item => item.email && item.email.toLowerCase() === email);
-  if (!account) return { ok: false };
-  if (account.role && account.role !== role) return { ok: false };
-  if (!crypto || !crypto.subtle) return { ok: false };
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(email + ':' + data.password));
-  const key = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
-  return { ok: account.key === key };
+// Sign in. Resolves { ok: true, profile } or { ok: false, reason? }.
+async function apiLogin(data){
+  if (!sb) return { ok: false };
+  const { data: res, error } = await sb.auth.signInWithPassword({
+    email: data.email.trim().toLowerCase(),
+    password: data.password
+  });
+  if (error || !res || !res.session){
+    // The server only reports "not verified" AFTER the password was correct.
+    return { ok: false, reason: error && error.code === 'email_not_confirmed' ? 'unverified' : '' };
+  }
+  const profile = await fetchOwnProfile();
+  // The role picked on the form must match the role the SERVER holds for this account.
+  if (!profile || profile.role !== roleKey(data.role)){
+    await sb.auth.signOut({ scope: 'local' });
+    return { ok: false };
+  }
+  if (!(await satisfyMfa(profile.role))){
+    await sb.auth.signOut({ scope: 'local' });
+    return { ok: false, reason: 'mfa' };
+  }
+  return { ok: true, profile };
+}
+
+// Real MFA (TOTP authenticator app). Anyone who has set it up must pass it;
+// roles in MFA_ROLES must set it up before they can continue.
+async function satisfyMfa(role){
+  const { data: factors } = await sb.auth.mfa.listFactors();
+  const verified = ((factors && factors.totp) || [])[0];
+  if (verified){
+    const code = await askCode({
+      title: 'Two-step verification',
+      text: 'Enter the 6-digit code from your authenticator app.'
+    });
+    if (!code) return false;
+    const { error } = await sb.auth.mfa.challengeAndVerify({ factorId: verified.id, code });
+    return !error;
+  }
+  if (!MFA_ROLES.includes(role)) return true;
+
+  const { data: enrol, error } = await sb.auth.mfa.enroll({ factorType: 'totp' });
+  if (error || !enrol) return false;
+  const code = await askCode({
+    title: 'Set up two-step verification',
+    text: 'Admin accounts need it. Scan the QR code with an authenticator app, or type the secret, then enter the 6-digit code.',
+    qr: enrol.totp.qr_code,
+    secret: enrol.totp.secret
+  });
+  const ok = code && !(await sb.auth.mfa.challengeAndVerify({ factorId: enrol.id, code })).error;
+  if (!ok) await sb.auth.mfa.unenroll({ factorId: enrol.id });   // don't leave a half-set-up factor
+  return !!ok;
+}
+
+// Small modal that asks for the 6-digit code. Built with textContent only (no innerHTML).
+function askCode({ title, text, qr, secret }){
+  return new Promise(resolve => {
+    const d = document.createElement('dialog');
+    d.style.cssText = 'max-width:340px;width:90%;padding:24px;border:0;border-radius:12px;background:#14213d;color:#fff;font:inherit';
+    const h = document.createElement('h2'); h.textContent = title; h.style.cssText = 'margin:0 0 8px;font-size:1.2rem';
+    const p = document.createElement('p');  p.textContent = text;  p.style.cssText = 'margin:0 0 12px;font-size:.9rem';
+    d.append(h, p);
+    if (qr){
+      const img = document.createElement('img');
+      img.src = qr; img.alt = 'QR code for your authenticator app';
+      img.style.cssText = 'display:block;width:180px;height:180px;margin:0 auto 8px;background:#fff;border-radius:8px';
+      d.append(img);
+    }
+    if (secret){
+      const sc = document.createElement('p');
+      sc.textContent = 'Secret: ' + secret;
+      sc.style.cssText = 'margin:0 0 12px;font:.8rem monospace;word-break:break-all';
+      d.append(sc);
+    }
+    const f = document.createElement('form');
+    const input = document.createElement('input');
+    input.type = 'text'; input.inputMode = 'numeric'; input.maxLength = 6;
+    input.autocomplete = 'one-time-code'; input.setAttribute('aria-label', '6-digit code');
+    input.style.cssText = 'width:100%;box-sizing:border-box;padding:10px;font-size:1.2rem;text-align:center;letter-spacing:.3em;border-radius:8px;border:0;color:#111;background:#fff';
+    const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:8px;margin-top:12px';
+    const ok = document.createElement('button'); ok.type = 'submit'; ok.textContent = 'Verify';
+    const no = document.createElement('button'); no.type = 'button'; no.textContent = 'Cancel';
+    [ok, no].forEach(b => b.style.cssText = 'flex:1;padding:10px;border-radius:8px;border:0;font:inherit;cursor:pointer');
+    row.append(ok, no); f.append(input, row); d.append(f);
+
+    let settled = false;
+    const finish = v => { if (settled) return; settled = true; d.close(); d.remove(); resolve(v); };
+    f.addEventListener('submit', e => { e.preventDefault(); finish(/^\d{6}$/.test(input.value.trim()) ? input.value.trim() : null); });
+    no.onclick = () => finish(null);
+    d.addEventListener('cancel', e => { e.preventDefault(); finish(null); });   // Escape key
+    document.body.append(d); d.showModal(); input.focus();
+  });
 }
 
 /* ==========================================================================
@@ -105,6 +214,15 @@ const linkRule = (hosts, name) => v => {
   }catch{
     return 'Enter a valid link';
   }
+};
+
+// One password policy: 12+ characters with upper-case, lower-case and a number.
+const passwordProblem = v => {
+  if (v.length < 12) return 'Use at least 12 characters';
+  if (!/[a-z]/.test(v) || !/[A-Z]/.test(v) || !/\d/.test(v)){
+    return 'Include upper-case, lower-case and a number';
+  }
+  return '';
 };
 
 const rules = {
@@ -143,11 +261,11 @@ const rules = {
   github:   linkRule(['github.com'], 'GitHub'),
   website:  linkRule(null, 'website'),
 
-  // When signing in we only check it's filled in.
-  // When registering we also require 8+ characters.
+  // When signing in we only check it's filled in. When registering the password must
+  // meet the one strong policy below (keep it in step with the Supabase Auth settings).
   pw: v => !v
     ? 'Enter your password'
-    : (mode === 'register' && v.length < 8 ? 'Use at least 8 characters' : ''),
+    : (mode === 'register' ? passwordProblem(v) : ''),
 
   // Must match the first password box
   pw2: v => v === $('#pw').value ? '' : "Passwords don't match"
@@ -245,6 +363,7 @@ function setMode(m){
   $$('.err').forEach(e => e.textContent = '');
   $$('[aria-invalid]').forEach(e => e.setAttribute('aria-invalid', 'false'));
   $('#form-err').textContent = '';
+  $('#form-ok').textContent = '';
 
   // Show or hide the team name question for the current mode and role
   updateTeamField();
@@ -350,6 +469,11 @@ $('#form').addEventListener('submit', async e => {
     return;
   }
 
+  if (mode === 'login' && throttleSecondsLeft() > 0){
+    $('#form-err').textContent = 'Too many attempts. Try again in ' + throttleSecondsLeft() + ' seconds.';
+    return;
+  }
+
   // --- Show a loading state on the button ---
   const btn   = $('#submit');
   const label = btn.textContent;
@@ -375,18 +499,35 @@ $('#form').addEventListener('submit', async e => {
   // Temporary address of the chosen photo, used to show it on the success screen
   user.photoUrl = user.photo ? URL.createObjectURL(user.photo) : '';
 
-  // --- Check the account and establish the local session ---
+  // --- Ask the server to check the account ---
   try{
-    const res = mode === 'register'
-      ? await apiRegister({
-          ...user,
-          about: $('#about').value.trim(),
-          password: $('#pw').value
-        })
-      : await apiLogin({ ...user, password: $('#pw').value });
+    if (mode === 'register'){
+      const needsApproval = ['Mentor', 'Judge', 'Super Admin'].includes(user.role);
+      await apiRegister({ ...user, about: $('#about').value.trim(), password: $('#pw').value });
+      // Same message whether or not the email was already registered (no account enumeration).
+      $('#form').reset(); skills = []; renderSkills(); clearPhotoPreview();
+      setMode('login');
+      $('#form-ok').textContent = "If that email can be registered, we've sent a verification link. "
+        + 'Verify your email, then sign in.'
+        + (needsApproval ? ' Mentor, Judge and Super Admin access is approved by an organiser.' : '');
+      return;
+    }
 
-    if (!res.ok) throw new Error();
-    await startLiveProgramSession();
+    const res = await apiLogin({ ...user, password: $('#pw').value });
+    if (!res.ok){
+      recordFailure();
+      $('#form-err').textContent =
+          res.reason === 'unverified' ? 'Please verify your email address first. Check your inbox for the link.'
+        : res.reason === 'mfa'        ? 'The verification code was not accepted. Sign in again to retry.'
+        : 'Email or password is incorrect. Check them and try again.';
+      return;
+    }
+    clearFailures();
+
+    // Show what the SERVER says about this account.
+    const p = res.profile;
+    user.name = p.name || ''; user.team = p.team || ''; user.job = p.job || '';
+    user.org = p.org || '';   user.skills = p.skills || []; user.links = p.links || {};
     $('#done-title').textContent = user.name
       ? 'Welcome, ' + user.name.split(' ')[0]
       : "You're in";
@@ -399,64 +540,29 @@ $('#form').addEventListener('submit', async e => {
     show('done');
     window.location.assign('live-program.html');
 
-  }catch{
+  }catch(err){
     // Failure: show a message at the top of the form
     $('#form-err').textContent = mode === 'login'
       ? 'Email or password is incorrect. Check them and try again.'
-      : "We couldn't create your account. Try again in a moment.";
+      : (err && err.code === 'weak_password'
+          ? 'That password is too weak. Use 12+ characters with upper-case, lower-case and a number.'
+          : "We couldn't create your account. Try again in a moment.");
 
   }finally{
     // Always restore the button, whether it worked or not
     btn.removeAttribute('aria-busy');
-    btn.textContent = label;
+    btn.textContent = mode === 'register' ? 'Create account' : 'Sign in';
     btn.disabled = false;
   }
 });
-
-// Edited by NkosinathiM-ship: persist the selected role for the live-program app.
-async function startLiveProgramSession(){
-  const email = user.email.trim().toLowerCase();
-  const role = user.role.toLowerCase().replace(/\s+/g, '');
-  const accountsKey = 'portal-accounts-v1';
-  const sessionKey = 'portal-session-v1';
-  const accounts = JSON.parse(localStorage.getItem(accountsKey) || '[]');
-  if (!Array.isArray(accounts)) throw new Error('Live program accounts must be a list.');
-
-  const index = accounts.findIndex(account =>
-    account && typeof account.email === 'string' && account.email.toLowerCase() === email
-  );
-  const existing = index >= 0 ? accounts[index] : {};
-  const digest = await crypto.subtle.digest(
-    'SHA-256',
-    new TextEncoder().encode(email + ':' + $('#pw').value)
-  );
-  const key = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
-  const account = {
-    ...existing,
-    email,
-    name: user.name || existing.name || email.split('@')[0],
-    team: user.team || existing.team || '',
-    job: user.job || existing.job || '',
-    org: user.org || existing.org || '',
-    about: user.about || existing.about || '',
-    skills: mode === 'register' ? user.skills : (existing.skills || []),
-    links: mode === 'register' ? user.links : (existing.links || {}),
-    role,
-    key
-  };
-
-  if (index >= 0) accounts[index] = account;
-  else accounts.push(account);
-  localStorage.setItem(accountsKey, JSON.stringify(accounts));
-  localStorage.setItem(sessionKey, email);
-}
 
 /* ==========================================================================
    10. BUTTONS: SIGN OUT
    ========================================================================== */
 
 // "Sign out" on the success screen clears everything and returns to sign in
-$('#signout').onclick = () => {
+$('#signout').onclick = async () => {
+  try { if (sb) await sb.auth.signOut({ scope: 'local' }); } catch {}   // revoke on the server
   $('#form').reset();
   user = null;
   setMode('login');

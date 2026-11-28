@@ -31,8 +31,6 @@ const CONFIG = {
     mealSchedule: "portal-coder-meal-schedule-v1",
     teamResources: "portal-team-resources-v1",
     judgingScores: "portal-judging-scores-v1",
-    accounts: "portal-accounts-v1",
-    session: "portal-session-v1",
     mentorRequests: "portal-mentor-requests-v1",
     mentorPresencePrefix: "portal-mentor-presence-v1:",
   },
@@ -487,15 +485,69 @@ const sessionsNow = () => {
 };
 const sessionsSignature = () => sessionsNow().map((s) => s.id + (s.live ? "L" : "")).join();
 
-/* ---- ACCOUNTS: loaded from the shared sign-in page's browser storage ---- */
-function saveAccounts() {
+/* ---- ACCOUNTS AND SESSION: the SERVER decides who the user is (Supabase Auth) ----
+   Nothing here trusts browser storage for identity or role. Roles come from
+   public.profiles, and what each person may read is enforced by Row Level Security. */
+const IDLE_LIMIT_MS = 30 * 60 * 1000; // sign out after 30 minutes without activity
+const SESSION_MAX_MS = 8 * 60 * 60 * 1000; // and never keep one sign-in longer than 8 hours
+const ACTIVITY_KEY = "portal-last-activity"; // shared by tabs so one busy tab keeps the others alive
+const MFA_ROLES = ["superadmin"]; // these roles must have passed two-step verification
+let idleTimer = null;
+let idleListening = false;
+
+const normalizeProfile = (p) => ({
+  ...p,
+  email: p.email || "",
+  name: p.name || "",
+  team: p.team || "",
+  job: p.job || "",
+  org: p.org || "",
+  about: p.about || "",
+  skills: Array.isArray(p.skills) ? p.skills : [],
+  links: p.links && typeof p.links === "object" ? p.links : {},
+});
+
+function noteActivity() {
+  const now = Date.now();
   try {
-    localStorage.setItem(CONFIG.storage.accounts, JSON.stringify(STATE.accounts));
+    if (now - Number(localStorage.getItem(ACTIVITY_KEY) || 0) > 15000) localStorage.setItem(ACTIVITY_KEY, String(now));
   } catch (e) {
-    /* storage blocked */
+    /* storage blocked: the in-memory timer below still works */
   }
 }
-// Signing in fixes the role to the one on the account.
+function armIdleTimer(ms) {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(checkIdle, ms);
+}
+async function checkIdle() {
+  if (!STATE.loggedIn) return;
+  let last = 0;
+  try {
+    last = Number(localStorage.getItem(ACTIVITY_KEY) || 0);
+  } catch (e) {
+    /* ignore */
+  }
+  const left = IDLE_LIMIT_MS - (Date.now() - last);
+  if (left > 1000) return armIdleTimer(left); // another tab was active more recently
+  await signOut();
+  window.location.assign("index.html");
+}
+function startIdleTimer() {
+  try {
+    localStorage.setItem(ACTIVITY_KEY, String(Date.now()));
+  } catch (e) {
+    /* ignore */
+  }
+  if (!idleListening) {
+    idleListening = true;
+    ["pointerdown", "keydown", "scroll", "touchstart"].forEach((type) =>
+      window.addEventListener(type, noteActivity, { passive: true }),
+    );
+  }
+  armIdleTimer(IDLE_LIMIT_MS);
+}
+
+// Signing in fixes the role to the one the server holds for the account.
 function signIn(user) {
   STATE.user = user;
   STATE.role = user.role;
@@ -509,23 +561,22 @@ function signIn(user) {
   } else {
     STATE.page = "teams";
   }
-  try {
-    localStorage.setItem(CONFIG.storage.session, user.email);
-  } catch (e) {
-    /* ignore */
-  }
+  startIdleTimer();
   updateMentorPresence();
 }
-function signOut() {
+// Signing out REVOKES the session on the server, not just a local flag.
+async function signOut() {
+  clearTimeout(idleTimer);
   clearMentorPresence();
   STATE.user = null;
   STATE.role = "guest";
   STATE.loggedIn = false;
   STATE.page = "live";
+  STATE.accounts = [];
   try {
-    localStorage.removeItem(CONFIG.storage.session);
+    if (window.portalAuth) await window.portalAuth.auth.signOut({ scope: "local" });
   } catch (e) {
-    /* ignore */
+    /* offline: the local token is dropped anyway */
   }
 }
 function isGuestAccess() {
@@ -551,22 +602,62 @@ function guardJudgingAccess() {
 }
 
 async function initAccounts() {
-  let saved = [];
+  STATE.accounts = [];
+  // Remove the old insecure browser-only accounts and session if an earlier version left them.
   try {
-    saved = JSON.parse(localStorage.getItem(CONFIG.storage.accounts)) || [];
+    localStorage.removeItem("portal-accounts-v1");
+    localStorage.removeItem("portal-session-v1");
   } catch (e) {
     /* ignore */
   }
-  STATE.accounts = Array.isArray(saved)
-    ? saved.filter((account) => account && typeof account.email === "string")
-    : [];
-  saveAccounts();
-  if (isGuestAccess()) return;
+  const sb = window.portalAuth;
+  if (!sb || isGuestAccess()) return;
   try {
-    const user = STATE.accounts.find((a) => a.email === localStorage.getItem(CONFIG.storage.session));
-    if (user) signIn(user); // keep people signed in after a refresh
+    const { data: { session } } = await sb.auth.getSession();
+    if (!session) return;
+
+    // Hard limit on how long one sign-in can last.
+    const signedInAt = Date.parse(session.user && session.user.last_sign_in_at);
+    if (signedInAt && Date.now() - signedInAt > SESSION_MAX_MS) {
+      await signOut();
+      return;
+    }
+
+    // Ask the server who this really is (this validates the token) and read the real role.
+    const { data: { user: authUser }, error: authError } = await sb.auth.getUser();
+    if (authError || !authUser) {
+      await signOut();
+      return;
+    }
+    const { data: profile, error: profileError } = await sb.from("profiles").select("*").eq("id", authUser.id).single();
+    if (profileError || !profile) {
+      await signOut();
+      return;
+    }
+
+    // Two-step verification: required for admin roles, and for anyone who has set it up.
+    const { data: aal } = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
+    const needsMfa = MFA_ROLES.includes(profile.role) || (aal && aal.nextLevel === "aal2");
+    if (needsMfa && !(aal && aal.currentLevel === "aal2")) {
+      await signOut();
+      return;
+    }
+
+    // Directory data: the database only returns the rows this person is allowed to see.
+    const { data: directory } = await sb.from("profiles").select("*");
+    STATE.accounts = (directory || []).map(normalizeProfile);
+    signIn(normalizeProfile(profile));
+
+    // If this session ends in another tab (or on the server), end it here too.
+    sb.auth.onAuthStateChange((event) => {
+      if (event === "SIGNED_OUT" && STATE.loggedIn) {
+        STATE.loggedIn = false;
+        clearMentorPresence();
+        window.location.assign("index.html");
+      }
+    });
   } catch (e) {
-    /* ignore */
+    /* network or auth failure: stay signed out */
   }
 }
 function loadMentorRequests() {
@@ -2145,9 +2236,9 @@ const ACTIONS = {
     drawPage();
   },
   // Edited by NkosinathiM-ship: clear the session and return to the login entry.
-  "auth-toggle": () => {
+  "auth-toggle": async () => {
     if (STATE.loggedIn) {
-      signOut();
+      await signOut();
       window.location.assign("index.html");
     } else {
       window.location.assign("index.html");
