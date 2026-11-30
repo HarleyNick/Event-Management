@@ -41,6 +41,12 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
    (public.profiles) and can only be changed by a super admin, never by this page.
    ========================================================================== */
 const sb = window.portalAuth;                  // created in js/auth-client.js
+
+// SUPER ADMIN ACCOUNT:
+// This app intentionally has no Super Admin demo credentials or public role option.
+// Create and verify a normal account, then set public.profiles.role = 'superadmin'
+// in the Supabase SQL editor using that account's email. Sign out and sign in again;
+// the super-admin role requires TOTP MFA and redirects to the Admin console.
 const roleKey = r => r.toLowerCase().replace(/\s+/g, '');
 const MFA_ROLES = ['superadmin', 'judge'];      // privileged roles that MUST use an authenticator app
 

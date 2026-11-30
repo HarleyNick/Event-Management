@@ -35,6 +35,16 @@
 
 <main class="panel" id="panel" data-mode="login">
 
+  <!-- SUPER ADMIN ACCESS
+       There is no public Super Admin sign-up or demo account.
+       To access the Super Admin console:
+       1. Sign in with the account created and verified in Supabase.
+       2. In the Supabase SQL editor, set that account's role to 'superadmin'.
+       3. Sign out, then sign in again and complete TOTP MFA setup.
+       SQL: update public.profiles set role='superadmin', requested_role=null
+            where email='the-verified-admin-email@example.com';
+  -->
+
   <div class="body">
 
     <!-- ====================================================================
