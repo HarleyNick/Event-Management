@@ -13,10 +13,10 @@
 - Mentor availability and mentorship requests sync in real time between open tabs on the same browser origin using browser storage and `BroadcastChannel`. They are not shared across devices or separate browser profiles; cross-device messaging requires a server-side realtime service.
 - On phone-sized screens, main-navigation labels are visually hidden while each icon button retains its accessible name.
 - Long broadcast messages scroll across the broadcast bar and pause on hover or keyboard focus; users who prefer reduced motion can scroll the message manually.
-- Events and program sessions start empty. Super Admins can publish events, manage settings and keynotes, manage public and private notices, update the coder meal schedule, and manage event-specific Team Directory resources. Accounts and event data are stored in the current browser.
+- Events and program sessions start empty. Super Admins can publish events, manage settings and keynotes, manage public and private notices, update the coder meal schedule, and manage event-specific Team Directory resources. Account identity and roles use Supabase profiles; event, judging, notice and chat data remain prototype browser data until server tables and RLS policies are added.
 - Role checks in the pages only hide menus. The database enforces access with Row Level Security (`supabase/migrations`). Sessions end after 30 minutes idle or 8 hours, and logout revokes the server session.
 - Shared page styles and scripts are in `css/` and `js/`; the Limpopo Dev Ecosystem logo is in `assets/`.
-- `judging-portal.html` provides the Judge scoring workspace and a Super Admin judge directory. Judges see only their own submissions; Super Admins see registered judge identities without scores.
+- `judging-portal.html` provides the Judge scoring workspace and a Super Admin judge directory. Browser-local scoring is prototype-only; server-backed judging tables, RLS and audit logging still need to be completed.
 
 ## Backend setup
 
@@ -29,4 +29,7 @@
    - URL configuration: add your site URL to the redirect allow-list.
    - Sessions: JWT expiry 3600 seconds; enable time-boxed and inactivity timeouts if your plan has them.
    - Hooks: point *Password verification attempt* at `public.hook_password_verification_attempt` for per-account lockout.
+   - Add exact URL allow-list entries only for the deployed site; set `confirmationUrl` in `js/supabase-config.js` to that exact confirmation URL.
+   - Enable server-side rate limits/CAPTCHA and per-session limits when available on the project plan.
 4. Make the first super admin with the SQL comment at the bottom of section 5 in the migration.
+5. Serve the site on an exact HTTPS origin. Do not place this app at the same GitHub Pages origin as older prototype repositories.

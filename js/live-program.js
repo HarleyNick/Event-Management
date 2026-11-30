@@ -232,6 +232,12 @@ const STATE = {
   pixelPalette: [], // Colours used for the pixel effect.
 };
 STATE.eventId = STATE.events[0]?.id || "";
+try {
+  const savedVotes = JSON.parse(sessionStorage.getItem("portal-qa-votes-v1") || "[]");
+  if (Array.isArray(savedVotes)) STATE.voted = savedVotes.filter((id) => typeof id === "number");
+} catch {
+  STATE.voted = [];
+}
 
 
 /* ==========================================================================
@@ -301,9 +307,10 @@ const clockShort = (ms) => new Date(ms).toLocaleTimeString([], { hour: "numeric"
 const timeLabel = (s) => clockShort(s.start) + " - " + clockShort(s.end);
 const toLocalInput = (ms) => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 16); // datetime-local wants local time
 const fmtWhen = (ms) => new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-const can = (role, id) => ALLOWED[role].includes(id);
+const can = (role, id) =>
+  Object.prototype.hasOwnProperty.call(ALLOWED, role) && ALLOWED[role].includes(id);
 // Edited by NkosinathiM-ship: build the menu from the signed-in role's permissions.
-const visibleMenu = () => MENU.filter((m) => ALLOWED[STATE.role].includes(m.id));
+const visibleMenu = () => MENU.filter((m) => can(STATE.role, m.id));
 const navItems = () => visibleMenu().filter((m) => m.id !== "auth");
 function showError(form, target, message) {
   target.textContent = message;
@@ -409,7 +416,7 @@ function saveMealSchedule() {
 function isSafeResourceUrl(value) {
   try {
     const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:";
+    return url.protocol === "https:" && !url.username && !url.password;
   } catch {
     return false;
   }
@@ -491,7 +498,7 @@ const sessionsSignature = () => sessionsNow().map((s) => s.id + (s.live ? "L" : 
 const IDLE_LIMIT_MS = 30 * 60 * 1000; // sign out after 30 minutes without activity
 const SESSION_MAX_MS = 8 * 60 * 60 * 1000; // and never keep one sign-in longer than 8 hours
 const ACTIVITY_KEY = "portal-last-activity"; // shared by tabs so one busy tab keeps the others alive
-const MFA_ROLES = ["superadmin"]; // these roles must have passed two-step verification
+const MFA_ROLES = ["superadmin", "judge"]; // privileged roles must pass two-step verification
 let idleTimer = null;
 let idleListening = false;
 
@@ -644,7 +651,7 @@ async function initAccounts() {
     }
 
     // Directory data: the database only returns the rows this person is allowed to see.
-    const { data: directory } = await sb.from("profiles").select("*");
+    const { data: directory } = await sb.from("directory_profiles").select("*");
     STATE.accounts = (directory || []).map(normalizeProfile);
     signIn(normalizeProfile(profile));
 
@@ -1760,7 +1767,16 @@ function handleEvent(form) {
     due = new Date(f.get("due"));
   if (due <= start) return showError(form, err, "The code freeze must be after the event starts.");
   if (due <= Date.now()) return showError(form, err, "The code freeze must be in the future.");
-  if (image && !/^https?:\/\//i.test(image)) return showError(form, err, "The banner link must start with https://");
+  if (image) {
+    try {
+      const imageUrl = new URL(image);
+      if (imageUrl.protocol !== "https:" || imageUrl.username || imageUrl.password) {
+        return showError(form, err, "The banner link must be a valid HTTPS URL.");
+      }
+    } catch {
+      return showError(form, err, "The banner link must be a valid HTTPS URL.");
+    }
+  }
   const created = {
     id: "ev-" + Date.now().toString(36),
     custom: true,
@@ -1892,7 +1908,7 @@ function handleTeamResource(form) {
     return;
   }
   if (!title || !description || !badge || !isSafeResourceUrl(url)) {
-    error.textContent = "Please provide a title, description, badge, and a valid http:// or https:// URL.";
+    error.textContent = "Please provide a title, description, badge, and a valid HTTPS URL.";
     return;
   }
   const resource = {
@@ -2135,11 +2151,14 @@ function handleMentorChat(form) {
   announceMentorHubChange();
 }
 function handleQuestion(form) {
+  if (!STATE.loggedIn) {
+    return showError(form, DOM.qaError, "Please sign in before posting a question.");
+  }
   const f = new FormData(form),
-    name = f.get("name").trim(),
-    team = f.get("team").trim(),
-    text = f.get("text").trim();
-  if (!name || !team || !text) return showError(form, DOM.qaError, "Please fill in your name, your team and your question."); // all three boxes are needed
+    text = f.get("text").trim(),
+    name = STATE.user.name || STATE.user.email,
+    team = STATE.user.team || "Member";
+  if (!text) return showError(form, DOM.qaError, "Please enter a question.");
   STATE.questions.push({
     id: Date.now(),
     name,
@@ -2262,10 +2281,16 @@ const ACTIONS = {
     drawPage();
   },
   vote: (v) => {
+    if (!STATE.loggedIn) return;
     const q = STATE.questions.find((i) => i.id === +v);
     if (q && !STATE.voted.includes(q.id)) {
       q.votes++;
       STATE.voted.push(q.id);
+      try {
+        sessionStorage.setItem("portal-qa-votes-v1", JSON.stringify(STATE.voted));
+      } catch {
+        /* The browser may block session storage. */
+      }
       DOM.qaList.innerHTML = qaListHtml();
     }
   },
@@ -2274,6 +2299,12 @@ const ACTIONS = {
   "update-banner": () => {
     const url = DOM.bannerImageInput.value.trim();
     if (!url) return;
+    try {
+      const safeUrl = new URL(url);
+      if (safeUrl.protocol !== "https:" || safeUrl.username || safeUrl.password) return;
+    } catch {
+      return;
+    }
     updateEvent({ image: url });
     STATE.notice = "Banner updated.";
     drawBanner();

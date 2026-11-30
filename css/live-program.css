@@ -17,10 +17,10 @@
    ========================================================================== */
 :root {
   /* ---- Fonts ---- */
-  --font-body: Inter, system-ui, sans-serif;
-  --font-heading: Archivo, Inter, sans-serif;
-  --font-heading-alt: Archivo, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-body: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-heading: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-heading-alt: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "Courier New", monospace;
 
   /* ---- Font sizes (the number is the size x 100, e.g. --fs-85 = .85rem) ---- */
   --fs-base: 17px;

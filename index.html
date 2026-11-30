@@ -1,21 +1,13 @@
 <!DOCTYPE html>
-<!-- Author: NkosinathiM-ship -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' https://*.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self'">
 <title>Sign in or register</title>
 
-<!-- Edited by NkosinathiM-ship: login page theme and relative asset paths. -->
-<!-- Styles: all the CSS lives in css/login.css -->
 <link rel="stylesheet" href="css/login.css">
-
-<!-- Apply the saved theme, defaulting to the site's dark theme before paint. -->
-<script>
-  try{
-    document.documentElement.dataset.theme = localStorage.getItem('theme') || 'dark';
-  }catch(e){}
-</script>
+<script src="js/theme-init.js"></script>
 </head>
 
 <!-- ==========================================================================
@@ -63,13 +55,6 @@
         <li data-n="3"><b>3</b><span>Finish</span></li>
       </ol>
 
-      <!-- Social sign-in buttons (not connected yet: see js/login.js) -->
-      <div class="social" data-step="1" role="group" aria-label="Sign in with a social account">
-        <button class="soc" type="button" data-provider="Facebook" aria-label="Continue with Facebook">f</button>
-        <button class="soc" type="button" data-provider="Google" aria-label="Continue with Google">G</button>
-      </div>
-      <p class="or" id="or-text" data-step="1">or use your account</p>
-
       <!-- novalidate: JavaScript does the validation so we control the messages -->
       <form id="form" novalidate>
 
@@ -86,8 +71,6 @@
             <label class="role"><input type="radio" name="role" value="Team"><span>Team</span></label>
             <label class="role"><input type="radio" name="role" value="Mentor"><span>Mentor</span></label>
             <label class="role"><input type="radio" name="role" value="Judge"><span>Judge</span></label>
-            <!-- Edited by NkosinathiM-ship: Super Admin role option. -->
-            <label class="role"><input type="radio" name="role" value="Super Admin"><span>Super Admin</span></label>
           </div>
           <p class="err" id="e-role"></p>
         </fieldset>
@@ -294,7 +277,7 @@
 
 <!-- JavaScript: all the page logic lives in js/login.js.
      It is loaded at the end of the body so the HTML above exists first. -->
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="assets/vendor/supabase.js"></script>
 <script src="js/supabase-config.js"></script>
 <script src="js/auth-client.js"></script>
 <script src="js/login.js"></script>

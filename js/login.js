@@ -42,7 +42,7 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
    ========================================================================== */
 const sb = window.portalAuth;                  // created in js/auth-client.js
 const roleKey = r => r.toLowerCase().replace(/\s+/g, '');
-const MFA_ROLES = ['superadmin'];              // roles that MUST use an authenticator app
+const MFA_ROLES = ['superadmin', 'judge'];      // privileged roles that MUST use an authenticator app
 
 // --- Courtesy brute-force delay (the REAL lockout is on the server, see the SQL hook) ---
 const THROTTLE_KEY = 'portal-login-throttle';
@@ -65,11 +65,15 @@ function clearFailures(){
 // The role sent here is only a REQUEST: the database trigger decides what is granted.
 async function apiRegister(data){
   if (!sb) throw new Error('Auth is not configured');
+  const cfg = window.PORTAL_SUPABASE || {};
+  const confirmationUrl = cfg.confirmationUrl && !cfg.confirmationUrl.includes('YOUR-SITE-DOMAIN')
+    ? cfg.confirmationUrl
+    : new URL('index.html', window.location.origin + '/').href;
   const { error } = await sb.auth.signUp({
     email: data.email.trim().toLowerCase(),
     password: data.password,
     options: {
-      emailRedirectTo: new URL('index.html', window.location.href).href,
+      emailRedirectTo: confirmationUrl,
       data: {
         name: data.name, team: data.team, job: data.job, org: data.org, about: data.about,
         skills: data.skills, links: data.links, requested_role: roleKey(data.role)
@@ -203,8 +207,10 @@ let step = 1;         // which registration step is showing (1, 2 or 3)
 const linkRule = (hosts, name) => v => {
   v = v.trim();
   if (!v) return '';
+  if (/^http:/i.test(v)) return 'Only HTTPS links are allowed';
   try{
-    const u = new URL(/^https?:\/\//i.test(v) ? v : 'https://' + v);
+    const u = new URL(/^https:\/\//i.test(v) ? v : 'https://' + v);
+    if (u.protocol !== 'https:') return 'Only HTTPS links are allowed';
     const host = u.hostname.replace(/^www\./, '');
     if (!host.includes('.')) return 'Enter a valid link';
     if (hosts && !hosts.some(h => host === h || host.endsWith('.' + h))){
@@ -342,7 +348,8 @@ function setMode(m){
   $('#ov-register').hidden = !reg;
 
   // Text that changes with the mode
-  $('#or-text').textContent = reg ? 'or use your email for registration' : 'or use your account';
+  const orText = $('#or-text');
+  if (orText) orText.textContent = reg ? 'or use your email for registration' : 'or use your account';
   $('#switch-q').textContent   = reg ? 'Already a member?' : 'New here?';
   $('#switch-btn').textContent = reg ? 'Sign in' : 'Create account';
 
@@ -691,7 +698,11 @@ function collectLinks(){
   Object.keys(LINK_LABELS).forEach(id => {
     const v = $('#' + id).value.trim();
     if (!v) return;
-    out[id] = new URL(/^https?:\/\//i.test(v) ? v : 'https://' + v).href;
+    if (/^http:/i.test(v)) return;
+    try {
+      const u = new URL(/^https:\/\//i.test(v) ? v : 'https://' + v);
+      if (u.protocol === 'https:') out[id] = u.href;
+    } catch {}
   });
   return out;
 }
